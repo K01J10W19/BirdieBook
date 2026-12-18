@@ -1795,7 +1795,7 @@ components:
           type: string
           minLength: 2
           maxLength: 100
-          example: Koh Chun Wei
+          example: Alice Tan
         email:
           type: string
           format: email
