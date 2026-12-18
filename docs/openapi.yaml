@@ -1,0 +1,2571 @@
+openapi: 3.0.3
+info:
+  title: Single-Venue Badminton Court Reservation System API
+  version: 1.0.0
+  description: |
+    Production-grade REST API contract (Phase 4 SSOT) for the Single-Venue Self-Operated Badminton Court Reservation System.
+
+    ### Architectural & Protocol Rules
+    1. **Scope:** Single-court per booking (1–4 consecutive 1-hour slots) + Stripe Checkout Hosted Page (Plan A).
+    2. **Authentication:** Laravel Sanctum Personal Access Tokens via `Authorization: Bearer <token>`.
+    3. **Monetary Convention:** All currency amounts are represented as integer cents in the smallest currency unit (e.g. `8000` + `MYR` = RM 80.00). Clients never submit authoritative prices; prices are computed server-side (`UC-05`) and snapshotted on booking creation.
+    4. **Dual-Track Time Convention:**
+       - Local venue court dates/times: `YYYY-MM-DD` and `HH:MM` (e.g. `"2026-12-18"`, `"19:00"`).
+       - Absolute timestamps (expiry countdowns, cutoff checks, audit logs): UTC ISO-8601 (`TIMESTAMPTZ`, e.g. `"2026-12-10T14:10:00Z"`).
+    5. **Observability:** Every response includes `X-Request-Id` for end-to-end log correlation.
+    6. **Concurrency & Idempotency:** `POST /bookings` requires an `Idempotency-Key` UUID header. Duplicate submissions return `200 OK` with the original booking and `checkout_url`.
+    7. **6-Layer Security Model:** Sanctum auth + `EnsureUserIsActive` middleware (instant ban revocation), `BookingPolicy` (Anti-IDOR), FormRequest strict whitelisting, grouped `RateLimiter`, raw-body Stripe HMAC signature verification, and API Resource output masking.
+
+servers:
+  - url: http://127.0.0.1:8000/api/v1
+    description: Local Laravel Development Server
+
+tags:
+  - name: Auth
+    description: Player registration, Sanctum token authentication, and session profile (UC-01, UC-02)
+  - name: Public Venue & Availability
+    description: Public venue rules and real-time court availability grid with dynamic quotes (UC-03, UC-10)
+  - name: Player Bookings
+    description: Atomic court lock, Stripe Checkout session resumption, order viewing, and self-service cancellation/refunds (UC-04 ~ UC-09)
+  - name: Admin Venue & Courts
+    description: Venue global settings, court registry enable/disable, and conflict-checked maintenance closures (UC-10, UC-11, UC-13, UC-17)
+  - name: Admin Pricing
+    description: Peak and off-peak dynamic pricing rules management with overlap validation (UC-12)
+  - name: Admin Bookings
+    description: Venue-wide order dashboard, in-person walk-in booking, on-site check-in, and audited override cancellations (UC-14, UC-15)
+  - name: Admin Users
+    description: Controlled staff creation, user search, ban/unban with token revocation, soft delete, and password reset trigger (UC-18)
+  - name: Webhooks
+    description: Zero-trust Stripe asynchronous webhook receiver with HMAC verification and event deduplication (UC-06, UC-09)
+
+paths:
+  # ============================================================================
+  # 1. PUBLIC & AUTH DOMAIN
+  # ============================================================================
+  /auth/register:
+    post:
+      tags: [Auth]
+      operationId: registerPlayer
+      summary: Register a new player account (UC-01)
+      description: |
+        Public registration endpoint. Rate limited to `5/min/IP`.
+        Strictly ignores any client-supplied `role` field and assigns `role = player`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '201':
+          description: Player registered and Sanctum token issued
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthTokenResponse'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      operationId: loginUser
+      summary: Authenticate player or admin and issue Bearer token (UC-02)
+      description: |
+        Rate limited to `5/min/IP+email`. Rejects suspended (`is_active = false`) or soft-deleted accounts with `403 ACCOUNT_SUSPENDED`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Login successful
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthTokenResponse'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/AccountSuspended'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logoutUser
+      summary: Revoke current Sanctum access token (UC-02)
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Current token revoked
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      operationId: getCurrentUser
+      summary: Get authenticated user profile and role (UC-02)
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Current active user profile
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/User'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/AccountSuspended'
+
+  /venue-settings:
+    get:
+      tags: [Public Venue & Availability]
+      operationId: getPublicVenueSettings
+      summary: Get global venue operating parameters (UC-10)
+      description: Public endpoint used by the React frontend to render opening hours, 14-day calendar window, lock countdown, and 24-hour refund policy.
+      responses:
+        '200':
+          description: Venue settings retrieved
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/VenueSetting'
+
+  /availability:
+    get:
+      tags: [Public Venue & Availability]
+      operationId: getCourtAvailability
+      summary: Get real-time court availability grid and hourly pricing (UC-03)
+      description: |
+        Rate limited to `60/min`. Aggregates active courts, maintenance blocks, confirmed bookings, unexpired payment locks, and dynamic hourly quotes.
+        Never leaks player PII or booking numbers. Slots in the past or within `min_cutoff_minutes` (15m) of start time are returned as `CLOSED`.
+      parameters:
+        - name: date
+          in: query
+          required: true
+          description: Target play date in venue local calendar (`YYYY-MM-DD`), within today to `max_advance_days` (14 days).
+          schema:
+            type: string
+            format: date
+            example: '2026-12-18'
+      responses:
+        '200':
+          description: Real-time availability grid
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/AvailabilityGrid'
+        '422':
+          $ref: '#/components/responses/BookingWindowOrValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+
+  # ============================================================================
+  # 2. PLAYER BOOKING DOMAIN
+  # ============================================================================
+  /bookings:
+    post:
+      tags: [Player Bookings]
+      operationId: createBooking
+      summary: Atomically lock court slots and create Stripe Checkout session (UC-04, UC-05, UC-06)
+      description: |
+        Rate limited to `10/min`. Two-step orchestration:
+        1. Short PostgreSQL transaction (~10ms): locks parent `courts` row (`FOR UPDATE`), validates rules/blocks, runs server-side `PricingService` (`UC-05`), inserts `bookings` (`PENDING_PAYMENT`, +10 min) and `booking_slots` (`released_at IS NULL`).
+        2. Outside transaction: creates Stripe Checkout Session (`idempotency_key = checkout_booking_{id}`). On Stripe failure, executes compensation transaction to cancel booking and release slots immediately.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBookingRequest'
+      responses:
+        '201':
+          description: Booking locked and Stripe Checkout URL generated
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateBookingResponse'
+        '200':
+          description: Idempotent replay — returns the original booking and Stripe Checkout URL for a previously processed `Idempotency-Key`
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateBookingResponse'
+        '400':
+          $ref: '#/components/responses/MissingIdempotencyKey'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/AccountSuspended'
+        '409':
+          description: Slot already taken (`SLOT_ALREADY_TAKEN`) or player already has an unpaid pending booking (`PENDING_BOOKING_EXISTS`)
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                slotAlreadyTaken:
+                  summary: Guardrail #3 — Slot already taken
+                  value:
+                    error:
+                      code: SLOT_ALREADY_TAKEN
+                      message: 所选场地时段刚刚已被预订，请刷新最新场况。
+                      details: {}
+                      meta: {}
+                    request_id: req_01JEV8K2M9X3A7B1
+                pendingBookingExists:
+                  summary: Guardrail #1 — Existing pending booking
+                  value:
+                    error:
+                      code: PENDING_BOOKING_EXISTS
+                      message: 您当前有一笔尚未支付的订单，请先完成支付或取消后再预订新场次。
+                      details: {}
+                      meta:
+                        pending_booking_id: 1019
+                        pending_booking_no: BK-20261218-7C1D
+                        expires_at: '2026-12-10T14:07:32Z'
+                    request_id: req_01JEV8K2M9X3A7B2
+        '422':
+          $ref: '#/components/responses/BookingWindowOrValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+        '503':
+          $ref: '#/components/responses/PaymentGatewayUnavailable'
+
+    get:
+      tags: [Player Bookings]
+      operationId: listPlayerBookings
+      summary: List authenticated player's own bookings (UC-07)
+      description: Strictly scoped to `bookings.user_id = auth()->id()`. Ordered by `created_at DESC`.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/BookingStatus'
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PerPageParam'
+      responses:
+        '200':
+          description: Paginated list of player bookings
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedBookingListResponse'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/AccountSuspended'
+
+  /bookings/{booking}:
+    get:
+      tags: [Player Bookings]
+      operationId: getPlayerBookingDetail
+      summary: Get single booking detail and redemption voucher (UC-07)
+      description: Protected by `BookingPolicy@view` (Anti-IDOR). Non-admin players can only access their own bookings.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BookingIdPath'
+      responses:
+        '200':
+          description: Booking detail with hourly price snapshots and payment summary
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/BookingDetail'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+        '404':
+          $ref: '#/components/responses/ResourceNotFound'
+
+  /bookings/{booking}/checkout-url:
+    get:
+      tags: [Player Bookings]
+      operationId: getBookingCheckoutUrl
+      summary: Retrieve active Stripe Checkout URL for a pending booking (UC-06)
+      description: Allows a player who accidentally closed the Stripe Checkout tab within the 10-minute lock window to resume payment using the existing `stripe_checkout_session_id`.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BookingIdPath'
+      responses:
+        '200':
+          description: Active Stripe Checkout URL retrieved
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    required: [booking_id, booking_no, checkout_url, expires_at]
+                    properties:
+                      booking_id:
+                        type: integer
+                        format: int64
+                      booking_no:
+                        type: string
+                      checkout_url:
+                        type: string
+                        format: uri
+                      expires_at:
+                        type: string
+                        format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+        '404':
+          $ref: '#/components/responses/ResourceNotFound'
+        '409':
+          $ref: '#/components/responses/InvalidBookingState'
+
+  /bookings/{booking}/cancel:
+    post:
+      tags: [Player Bookings]
+      operationId: cancelPlayerBooking
+      summary: Self-service booking cancellation and conditional refund (UC-08, UC-09)
+      description: |
+        Protected by `BookingPolicy@cancel`.
+        - If `PENDING_PAYMENT`: expires remote Stripe Checkout session first, then transitions to `CANCELLED` and releases slots immediately (`refund_initiated: false`).
+        - If `CONFIRMED`: verifies `NOW() <= start_at - free_cancel_hours` (24h). If eligible, transitions to `REFUND_PENDING`, releases slots immediately, and initiates Stripe full refund (`UC-09`).
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BookingIdPath'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason:
+                  type: string
+                  maxLength: 500
+                  nullable: true
+                  example: 临时有事无法到场
+      responses:
+        '200':
+          description: Booking cancelled (or refund initiated)
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/CancelBookingResult'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+        '404':
+          $ref: '#/components/responses/ResourceNotFound'
+        '409':
+          $ref: '#/components/responses/InvalidBookingState'
+        '422':
+          description: Cancellation window passed (< 24h before start time)
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: CANCELLATION_WINDOW_PASSED
+                  message: 距离开场不足 24 小时，无法自助取消，请联系球馆前台协助处理。
+                  details: {}
+                  meta:
+                    free_cancel_hours: 24
+                    start_at: '2026-12-18T11:00:00Z'
+                request_id: req_01JEV8K2M9X3A7B3
+        '503':
+          $ref: '#/components/responses/PaymentGatewayUnavailable'
+
+  # ============================================================================
+  # 3. ADMIN VENUE, COURTS & MAINTENANCE BLOCKS DOMAIN
+  # ============================================================================
+  /admin/venue-settings:
+    put:
+      tags: [Admin Venue & Courts]
+      operationId: updateVenueSettings
+      summary: Update single-venue global configuration (UC-10)
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateVenueSettingRequest'
+      responses:
+        '200':
+          description: Venue settings updated
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/VenueSetting'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /admin/courts:
+    get:
+      tags: [Admin Venue & Courts]
+      operationId: adminListCourts
+      summary: List all courts including disabled ones (UC-11)
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Complete court registry ordered by `sort_order`
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Court'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+
+    post:
+      tags: [Admin Venue & Courts]
+      operationId: adminCreateCourt
+      summary: Create a new court (UC-11)
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateCourtRequest'
+      responses:
+        '201':
+          description: Court created
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Court'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /admin/courts/{court}:
+    patch:
+      tags: [Admin Venue & Courts]
+      operationId: adminUpdateCourt
+      summary: Update court metadata or toggle active status (UC-11)
+      description: No `DELETE` endpoint exists by design (`ON DELETE RESTRICT`). Disabling a court only blocks new reservations without affecting existing bookings.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CourtIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateCourtRequest'
+      responses:
+        '200':
+          description: Court updated
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Court'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+        '404':
+          $ref: '#/components/responses/ResourceNotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /admin/court-blocks:
+    get:
+      tags: [Admin Venue & Courts]
+      operationId: adminListCourtBlocks
+      summary: List maintenance and event closures (UC-13)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: court_id
+          in: query
+          schema:
+            type: integer
+            format: int64
+        - name: from_date
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: to_date
+          in: query
+          schema:
+            type: string
+            format: date
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PerPageParam'
+      responses:
+        '200':
+          description: Paginated maintenance closures
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/CourtBlock'
+                  meta:
+                    $ref: '#/components/schemas/PaginationMetaWrapper'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+
+    post:
+      tags: [Admin Venue & Courts]
+      operationId: adminCreateCourtBlock
+      summary: Create maintenance closure with active booking conflict check (UC-13, UC-17)
+      description: |
+        Locks parent `courts` row (`SELECT ... FOR UPDATE`) to serialize against concurrent online/walk-in bookings.
+        Executes `UC-17` conflict check against `booking_slots` (`released_at IS NULL`). Rejects with `409 COURT_BLOCK_CONFLICT` if any active booking exists.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateCourtBlockRequest'
+      responses:
+        '201':
+          description: Maintenance block created
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/CourtBlock'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+        '409':
+          description: Conflicting active bookings detected (UC-17)
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: COURT_BLOCK_CONFLICT
+                  message: 该时段存在有效订单，请先联系球友取消或换场后再封场。
+                  details: {}
+                  meta:
+                    conflicts:
+                      - booking_id: 1024
+                        booking_no: BK-20261218-A9F2
+                        status: CONFIRMED
+                        slots: ['19:00', '20:00']
+                request_id: req_01JEV8K2M9X3A7B4
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /admin/court-blocks/{block}:
+    delete:
+      tags: [Admin Venue & Courts]
+      operationId: adminDeleteCourtBlock
+      summary: Lift a maintenance closure early (UC-13)
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CourtBlockIdPath'
+      responses:
+        '200':
+          description: Maintenance closure removed
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+        '404':
+          $ref: '#/components/responses/ResourceNotFound'
+
+  # ============================================================================
+  # 4. ADMIN PRICING ENGINE DOMAIN
+  # ============================================================================
+  /admin/pricing-rules:
+    get:
+      tags: [Admin Pricing]
+      operationId: adminListPricingRules
+      summary: List all dynamic pricing rules (UC-12)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: court_tier
+          in: query
+          schema:
+            $ref: '#/components/schemas/CourtTier'
+        - name: day_type
+          in: query
+          schema:
+            $ref: '#/components/schemas/DayType'
+      responses:
+        '200':
+          description: List of pricing rules
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PricingRule'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+
+    post:
+      tags: [Admin Pricing]
+      operationId: adminCreatePricingRule
+      summary: Create a dynamic pricing rule with overlap validation (UC-12)
+      description: Rejects overlapping time windows for the same `(court_tier, day_type)` when active with `422 PRICING_RULE_OVERLAP`. Never modifies historical booking price snapshots.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreatePricingRuleRequest'
+      responses:
+        '201':
+          description: Pricing rule created
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/PricingRule'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+        '422':
+          $ref: '#/components/responses/PricingOverlapOrValidationError'
+
+  /admin/pricing-rules/{rule}:
+    patch:
+      tags: [Admin Pricing]
+      operationId: adminUpdatePricingRule
+      summary: Update a dynamic pricing rule (UC-12)
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/PricingRuleIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdatePricingRuleRequest'
+      responses:
+        '200':
+          description: Pricing rule updated
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/PricingRule'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+        '404':
+          $ref: '#/components/responses/ResourceNotFound'
+        '422':
+          $ref: '#/components/responses/PricingOverlapOrValidationError'
+
+    delete:
+      tags: [Admin Pricing]
+      operationId: adminDeletePricingRule
+      summary: Delete a pricing rule (UC-12)
+      description: Safe to delete because historical bookings store immutable price snapshots (`total_cents`, `unit_price_cents`).
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/PricingRuleIdPath'
+      responses:
+        '200':
+          description: Pricing rule deleted
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+        '404':
+          $ref: '#/components/responses/ResourceNotFound'
+
+  # ============================================================================
+  # 5. ADMIN BOOKINGS OPERATIONS DOMAIN
+  # ============================================================================
+  /admin/bookings:
+    get:
+      tags: [Admin Bookings]
+      operationId: adminListBookings
+      summary: Venue-wide booking dashboard with multi-filter search (UC-14)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: play_date
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: court_id
+          in: query
+          schema:
+            type: integer
+            format: int64
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/BookingStatus'
+        - name: booking_source
+          in: query
+          schema:
+            $ref: '#/components/schemas/BookingSource'
+        - name: search
+          in: query
+          description: Search by `booking_no`, player name/phone, or walk-in `guest_phone`.
+          schema:
+            type: string
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PerPageParam'
+      responses:
+        '200':
+          description: Paginated venue bookings
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedBookingListResponse'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+
+  /admin/bookings/walk-in:
+    post:
+      tags: [Admin Bookings]
+      operationId: adminCreateWalkInBooking
+      summary: Create an in-person walk-in booking bypassing the 15-min cutoff (UC-14, UC-05)
+      description: |
+        Shares parent `courts` row lock and PostgreSQL Guardrail #3 (`uq_active_court_slot`) so walk-in bookings can never collide with online bookings.
+        Computes authoritative pricing via `PricingService` (`UC-05`), writes booking directly as `CONFIRMED`, and records an offline `SUCCEEDED` payment row.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateWalkInBookingRequest'
+      responses:
+        '201':
+          description: Walk-in booking confirmed
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/BookingDetail'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+        '409':
+          description: Slot already occupied by an online booking, another walk-in, or maintenance closure
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /admin/bookings/{booking}/check-in:
+    post:
+      tags: [Admin Bookings]
+      operationId: adminCheckInBooking
+      summary: Redeem and check in a confirmed booking on arrival (UC-14)
+      description: Transitions booking from `CONFIRMED` to terminal state `COMPLETED` and stamps `checked_in_at = NOW()`. Permanently locks further cancellations or refunds.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BookingIdPath'
+      responses:
+        '200':
+          description: Booking checked in
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/BookingDetail'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+        '404':
+          $ref: '#/components/responses/ResourceNotFound'
+        '409':
+          $ref: '#/components/responses/InvalidBookingState'
+
+  /admin/bookings/{booking}/override-cancel:
+    post:
+      tags: [Admin Bookings]
+      operationId: adminOverrideCancelBooking
+      summary: Special-approval cancellation bypassing 24-hour cutoff with mandatory audit log (UC-15, UC-09)
+      description: |
+        Requires mandatory `reason` written to `admin_audit_logs` (`action = BOOKING_OVERRIDE_CANCEL`).
+        - Online `CONFIRMED`: releases slots immediately, sets `REFUND_PENDING`, and triggers Stripe full refund (`UC-09`).
+        - Offline `WALK_IN` `CONFIRMED`: sets `CANCELLED` and releases slots (cash/QR refunded manually at counter).
+        - `PENDING_PAYMENT`: expires remote Stripe session, sets `CANCELLED`, and releases slots.
+        - Rejects already `COMPLETED` or terminal bookings with `409 INVALID_BOOKING_STATE`.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BookingIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason:
+                  type: string
+                  minLength: 3
+                  maxLength: 500
+                  example: 球友突发高烧无法到场，前台特批全额退款
+      responses:
+        '200':
+          description: Override cancellation executed and audited
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/CancelBookingResult'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+        '404':
+          $ref: '#/components/responses/ResourceNotFound'
+        '409':
+          $ref: '#/components/responses/InvalidBookingState'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '503':
+          $ref: '#/components/responses/PaymentGatewayUnavailable'
+
+  # ============================================================================
+  # 6. ADMIN USERS & STAFF MANAGEMENT DOMAIN
+  # ============================================================================
+  /admin/users:
+    get:
+      tags: [Admin Users]
+      operationId: adminListUsers
+      summary: Search and filter players and staff accounts (UC-18)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: search
+          in: query
+          description: Fuzzy match on `name`, `email`, or `phone`.
+          schema:
+            type: string
+        - name: role
+          in: query
+          schema:
+            $ref: '#/components/schemas/UserRole'
+        - name: is_active
+          in: query
+          schema:
+            type: boolean
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PerPageParam'
+      responses:
+        '200':
+          description: Paginated list of users (masked via API Resource)
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/User'
+                  meta:
+                    $ref: '#/components/schemas/PaginationMetaWrapper'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+
+    post:
+      tags: [Admin Users]
+      operationId: adminCreateUser
+      summary: Controlled creation of admin/staff or assisted player account (UC-18)
+      description: Only authenticated admins can create `admin` accounts. Triggers asynchronous password setup/reset notification; never returns plaintext passwords.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminCreateUserRequest'
+      responses:
+        '201':
+          description: User account created and audit logged
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/User'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /admin/users/{user}:
+    get:
+      tags: [Admin Users]
+      operationId: adminGetUserDetail
+      summary: View user details and upcoming booking counts (UC-18)
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/UserIdPath'
+      responses:
+        '200':
+          description: User detail retrieved
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/AdminUserDetail'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+        '404':
+          $ref: '#/components/responses/ResourceNotFound'
+
+    patch:
+      tags: [Admin Users]
+      operationId: adminUpdateUser
+      summary: Update user profile, change role, or ban/unban account (UC-18)
+      description: |
+        Enforces anti-lockout guardrails (`422 ADMIN_SELF_LOCKOUT`): admins cannot ban or demote themselves, and at least 1 active admin must always remain.
+        Setting `is_active = false` immediately revokes all Sanctum tokens, logs `USER_BAN` in `admin_audit_logs`, and returns `meta.upcoming_confirmed_bookings` so the admin can decide whether to keep or override-cancel them via `UC-15`.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/UserIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminUpdateUserRequest'
+      responses:
+        '200':
+          description: User updated
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/User'
+                  meta:
+                    type: object
+                    properties:
+                      tokens_revoked:
+                        type: boolean
+                      upcoming_confirmed_bookings:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/BookingConflictItem'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+        '404':
+          $ref: '#/components/responses/ResourceNotFound'
+        '422':
+          $ref: '#/components/responses/AdminLockoutOrValidationError'
+
+    delete:
+      tags: [Admin Users]
+      operationId: adminSoftDeleteUser
+      summary: Soft-delete a user account (UC-18)
+      description: Strictly executes `SoftDeletes` (`deleted_at = NOW()`, `is_active = false`, revokes all tokens). Physical deletion is never performed to preserve financial foreign keys (`ON DELETE RESTRICT`). Enforces anti-lockout rules.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/UserIdPath'
+      responses:
+        '200':
+          description: User soft-deleted and tokens revoked
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+        '404':
+          $ref: '#/components/responses/ResourceNotFound'
+        '422':
+          $ref: '#/components/responses/AdminLockoutOrValidationError'
+
+  /admin/users/{user}/send-password-reset:
+    post:
+      tags: [Admin Users]
+      operationId: adminSendPasswordReset
+      summary: Dispatch a password reset email to a user (UC-18)
+      description: Enforces zero-plaintext-password boundary. Admins can trigger a password reset email but can never view or overwrite a user's password directly.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/UserIdPath'
+      responses:
+        '202':
+          description: Password reset email queued asynchronously
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrSuspended'
+        '404':
+          $ref: '#/components/responses/ResourceNotFound'
+
+  # ============================================================================
+  # 7. EXTERNAL PAYMENT WEBHOOK DOMAIN
+  # ============================================================================
+  /webhooks/stripe:
+    post:
+      tags: [Webhooks]
+      operationId: handleStripeWebhook
+      summary: Receive and process signed Stripe Webhook events (UC-06, UC-09)
+      description: |
+        No Sanctum authentication and exempt from CSRF. Follows the 4-step funnel:
+        1. Local HMAC verification of raw HTTP body against `Stripe-Signature` (`400 INVALID_WEBHOOK_SIGNATURE` on failure).
+        2. Insert into `stripe_webhook_events` (`stripe_event_id` unique); duplicates immediately return `200 OK`.
+        3. Lock booking row (`FOR UPDATE`), validate `BookingStatus` transition (never revive `EXPIRED`/`CANCELLED`; late payments queue `AutoRefundLatePaymentJob`), update `bookings` & `payments` (storing `stripe_payment_intent_id`).
+        4. Dispatch notifications via `->afterCommit()` and respond `200 OK` rapidly.
+
+        Handled events: `checkout.session.completed`, `checkout.session.expired`, `charge.refunded`, `refund.updated`.
+      security:
+        - StripeSignature: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Raw Stripe Event JSON payload verified against `Stripe-Signature`
+              required: [id, type, data]
+              properties:
+                id:
+                  type: string
+                  example: evt_3Q8x9z2eZvKYlo2C1a2b3c4d
+                type:
+                  type: string
+                  example: checkout.session.completed
+                data:
+                  type: object
+      responses:
+        '200':
+          description: Event accepted, processed, or safely deduplicated
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [received]
+                properties:
+                  received:
+                    type: boolean
+                    example: true
+        '400':
+          $ref: '#/components/responses/InvalidWebhookSignature'
+
+# ==============================================================================
+# COMPONENTS: SECURITY, PARAMETERS, HEADERS, RESPONSES & SCHEMAS
+# ==============================================================================
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: Laravel Sanctum Personal Access Token
+    StripeSignature:
+      type: apiKey
+      in: header
+      name: Stripe-Signature
+      description: Stripe HMAC-SHA256 webhook signature verified against raw request body using `STRIPE_WEBHOOK_SECRET`.
+
+  headers:
+    XRequestId:
+      description: Unique request correlation ID echoed in Laravel structured logs.
+      schema:
+        type: string
+        example: req_01JEV8K2M9X3A7B1
+    RetryAfter:
+      description: Number of seconds to wait before retrying after hitting a rate limit.
+      schema:
+        type: integer
+        example: 45
+
+  parameters:
+    IdempotencyKeyHeader:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Client-generated UUID v4 per checkout attempt to guarantee safe retries on unstable networks (PostgreSQL Guardrail #2).
+      schema:
+        type: string
+        format: uuid
+        example: 550e8400-e29b-41d4-a716-446655440000
+    BookingIdPath:
+      name: booking
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
+    CourtIdPath:
+      name: court
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
+    CourtBlockIdPath:
+      name: block
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
+    PricingRuleIdPath:
+      name: rule
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
+    UserIdPath:
+      name: user
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
+    PageParam:
+      name: page
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    PerPageParam:
+      name: per_page
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 15
+
+  responses:
+    MissingIdempotencyKey:
+      description: Missing required `Idempotency-Key` request header
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: MISSING_IDEMPOTENCY_KEY
+              message: 请求头缺少必需的 Idempotency-Key (UUID)。
+              details: {}
+              meta: {}
+            request_id: req_01JEV8K2M9X3A7B5
+
+    InvalidWebhookSignature:
+      description: Invalid or tampered Stripe webhook signature
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: INVALID_WEBHOOK_SIGNATURE
+              message: Stripe Webhook 签名校验失败。
+              details: {}
+              meta: {}
+            request_id: req_01JEV8K2M9X3A7B6
+
+    Unauthenticated:
+      description: Missing, invalid, or revoked Bearer token (or invalid login credentials)
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: UNAUTHENTICATED
+              message: 未登录或登录凭证已失效，请重新登录。
+              details: {}
+              meta: {}
+            request_id: req_01JEV8K2M9X3A7B7
+
+    AccountSuspended:
+      description: Account has been suspended or soft-deleted by an administrator
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: ACCOUNT_SUSPENDED
+              message: 您的账号已被管理员停用，请联系球馆客服处理。
+              details: {}
+              meta: {}
+            request_id: req_01JEV8K2M9X3A7B8
+
+    ForbiddenOrSuspended:
+      description: Insufficient role permissions, IDOR policy denial (`FORBIDDEN`), or suspended account (`ACCOUNT_SUSPENDED`)
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: FORBIDDEN
+              message: 您无权访问或操作该资源。
+              details: {}
+              meta: {}
+            request_id: req_01JEV8K2M9X3A7B9
+
+    ResourceNotFound:
+      description: Requested resource does not exist
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: RESOURCE_NOT_FOUND
+              message: 请求的资源不存在。
+              details: {}
+              meta: {}
+            request_id: req_01JEV8K2M9X3A7BA
+
+    InvalidBookingState:
+      description: Illegal booking or payment state machine transition
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: INVALID_BOOKING_STATE
+              message: 当前订单状态不允许执行此操作，请刷新最新订单状态。
+              details: {}
+              meta: {}
+            request_id: req_01JEV8K2M9X3A7BB
+
+    ValidationError:
+      description: Input validation failed
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: VALIDATION_ERROR
+              message: 提交的数据校验未通过，请检查表单字段。
+              details:
+                slots: ['所选时段必须是连续的 1 到 4 个整点小时。']
+              meta: {}
+            request_id: req_01JEV8K2M9X3A7BC
+
+    BookingWindowOrValidationError:
+      description: Validation failed (`VALIDATION_ERROR`) or requested date/time violates 14-day / 15-minute window (`BOOKING_WINDOW_CLOSED`)
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: BOOKING_WINDOW_CLOSED
+              message: 所选时段已超出提前 14 天可订窗口或距开场不足 15 分钟。
+              details: {}
+              meta: {}
+            request_id: req_01JEV8K2M9X3A7BD
+
+    PricingOverlapOrValidationError:
+      description: Validation failed (`VALIDATION_ERROR`) or active pricing rule time window overlaps (`PRICING_RULE_OVERLAP`)
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: PRICING_RULE_OVERLAP
+              message: 同一场地等级和日期类型下的启用价目时段不允许重叠。
+              details: {}
+              meta: {}
+            request_id: req_01JEV8K2M9X3A7BE
+
+    AdminLockoutOrValidationError:
+      description: Validation failed (`VALIDATION_ERROR`) or anti-lockout rule triggered (`ADMIN_SELF_LOCKOUT`)
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: ADMIN_SELF_LOCKOUT
+              message: 禁止封禁/降权自己，且全系统必须至少保留 1 名活跃管理员。
+              details: {}
+              meta: {}
+            request_id: req_01JEV8K2M9X3A7BF
+
+    RateLimitExceeded:
+      description: Too many requests
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: RATE_LIMIT_EXCEEDED
+              message: 请求过于频繁，请稍后再试。
+              details: {}
+              meta:
+                retry_after_seconds: 45
+            request_id: req_01JEV8K2M9X3A7C0
+
+    PaymentGatewayUnavailable:
+      description: Stripe API timeout or 5xx error (local slot lock automatically compensated and released)
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: PAYMENT_GATEWAY_UNAVAILABLE
+              message: 支付通道暂时繁忙，系统已自动释放占位，请稍后重试。
+              details: {}
+              meta: {}
+            request_id: req_01JEV8K2M9X3A7C1
+
+  schemas:
+    # --------------------------------------------------------------------------
+    # Domain Enums (100% aligned with Phase 2 Laravel BackedEnums & DB CHECKs)
+    # --------------------------------------------------------------------------
+    ErrorCode:
+      type: string
+      description: Complete 18-code unified application error dictionary
+      enum:
+        - MISSING_IDEMPOTENCY_KEY
+        - INVALID_WEBHOOK_SIGNATURE
+        - UNAUTHENTICATED
+        - ACCOUNT_SUSPENDED
+        - FORBIDDEN
+        - RESOURCE_NOT_FOUND
+        - SLOT_ALREADY_TAKEN
+        - PENDING_BOOKING_EXISTS
+        - COURT_BLOCK_CONFLICT
+        - INVALID_BOOKING_STATE
+        - RESOURCE_IN_USE
+        - VALIDATION_ERROR
+        - BOOKING_WINDOW_CLOSED
+        - CANCELLATION_WINDOW_PASSED
+        - PRICING_RULE_OVERLAP
+        - ADMIN_SELF_LOCKOUT
+        - RATE_LIMIT_EXCEEDED
+        - PAYMENT_GATEWAY_UNAVAILABLE
+
+    UserRole:
+      type: string
+      enum: [player, admin]
+
+    CourtTier:
+      type: string
+      enum: [STANDARD, VIP]
+
+    DayType:
+      type: string
+      enum: [WEEKDAY, WEEKEND]
+
+    SlotAvailabilityStatus:
+      type: string
+      enum: [AVAILABLE, LOCKED, BOOKED, MAINTENANCE, CLOSED]
+
+    BookingSource:
+      type: string
+      enum: [ONLINE, WALK_IN]
+
+    BookingStatus:
+      type: string
+      enum:
+        - PENDING_PAYMENT
+        - CONFIRMED
+        - COMPLETED
+        - EXPIRED
+        - CANCELLED
+        - REFUND_PENDING
+        - REFUNDED
+
+    PaymentProvider:
+      type: string
+      enum: [STRIPE, OFFLINE_CASH, OFFLINE_QR]
+
+    OfflinePaymentProvider:
+      type: string
+      enum: [OFFLINE_CASH, OFFLINE_QR]
+
+    PaymentStatus:
+      type: string
+      enum:
+        - INITIATED
+        - SUCCEEDED
+        - EXPIRED
+        - REFUND_PENDING
+        - REFUNDED
+        - FAILED
+
+    # --------------------------------------------------------------------------
+    # Standard Envelopes
+    # --------------------------------------------------------------------------
+    ErrorResponse:
+      type: object
+      required: [error, request_id]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              $ref: '#/components/schemas/ErrorCode'
+            message:
+              type: string
+            details:
+              type: object
+              additionalProperties:
+                type: array
+                items:
+                  type: string
+              description: Field-level validation errors (for 422 VALIDATION_ERROR)
+            meta:
+              type: object
+              additionalProperties: true
+              description: Structured conflict metadata (e.g. pending_booking_id, conflicts, free_cancel_hours)
+        request_id:
+          type: string
+          example: req_01JEV8K2M9X3A7B1
+
+    MessageEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [message]
+          properties:
+            message:
+              type: string
+
+    PaginationMeta:
+      type: object
+      required: [current_page, per_page, total, last_page]
+      properties:
+        current_page:
+          type: integer
+          example: 1
+        per_page:
+          type: integer
+          example: 15
+        total:
+          type: integer
+          example: 42
+        last_page:
+          type: integer
+          example: 3
+
+    PaginationMetaWrapper:
+      type: object
+      required: [pagination]
+      properties:
+        pagination:
+          $ref: '#/components/schemas/PaginationMeta'
+
+    # --------------------------------------------------------------------------
+    # M1: Auth & Users Schemas
+    # --------------------------------------------------------------------------
+    RegisterRequest:
+      type: object
+      required: [name, email, phone, password, password_confirmation]
+      properties:
+        name:
+          type: string
+          minLength: 2
+          maxLength: 100
+          example: Koh Chun Wei
+        email:
+          type: string
+          format: email
+          maxLength: 255
+          example: alice@player.test
+        phone:
+          type: string
+          maxLength: 30
+          example: '+60123456789'
+        password:
+          type: string
+          format: password
+          minLength: 8
+        password_confirmation:
+          type: string
+          format: password
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+          example: alice@player.test
+        password:
+          type: string
+          format: password
+        device_name:
+          type: string
+          maxLength: 100
+          example: react-web
+
+    User:
+      type: object
+      required: [id, name, email, phone, role, is_active, created_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 2
+        name:
+          type: string
+          example: Alice Tan
+        email:
+          type: string
+          format: email
+          example: alice@player.test
+        phone:
+          type: string
+          example: '+60123456789'
+        role:
+          $ref: '#/components/schemas/UserRole'
+        is_active:
+          type: boolean
+          example: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    AdminUserDetail:
+      allOf:
+        - $ref: '#/components/schemas/User'
+        - type: object
+          properties:
+            total_bookings_count:
+              type: integer
+            upcoming_confirmed_bookings_count:
+              type: integer
+
+    AuthTokenResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [token, token_type, user]
+          properties:
+            token:
+              type: string
+              example: 1|aBcDeFgHiJkLmNoPqRsTuVwXyZ123456
+            token_type:
+              type: string
+              enum: [Bearer]
+            user:
+              $ref: '#/components/schemas/User'
+
+    AdminCreateUserRequest:
+      type: object
+      required: [name, email, phone, role]
+      properties:
+        name:
+          type: string
+          maxLength: 100
+        email:
+          type: string
+          format: email
+          maxLength: 255
+        phone:
+          type: string
+          maxLength: 30
+        role:
+          $ref: '#/components/schemas/UserRole'
+
+    AdminUpdateUserRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          maxLength: 100
+        phone:
+          type: string
+          maxLength: 30
+        role:
+          $ref: '#/components/schemas/UserRole'
+        is_active:
+          type: boolean
+        reason:
+          type: string
+          maxLength: 500
+          description: Optional audit reason (recommended when banning or changing role)
+
+    # --------------------------------------------------------------------------
+    # M2: Venue Settings, Courts & Blocks Schemas
+    # --------------------------------------------------------------------------
+    VenueSetting:
+      type: object
+      required:
+        - venue_name
+        - timezone
+        - currency
+        - open_time
+        - close_time
+        - max_advance_days
+        - min_cutoff_minutes
+        - lock_duration_minutes
+        - free_cancel_hours
+        - max_slots_per_booking
+      properties:
+        venue_name:
+          type: string
+          example: Apex Badminton Arena
+        timezone:
+          type: string
+          example: Asia/Kuala_Lumpur
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+          example: MYR
+        open_time:
+          type: string
+          pattern: '^\d{2}:\d{2}$'
+          example: '08:00'
+        close_time:
+          type: string
+          pattern: '^\d{2}:\d{2}$'
+          example: '23:00'
+        max_advance_days:
+          type: integer
+          minimum: 1
+          maximum: 90
+          example: 14
+        min_cutoff_minutes:
+          type: integer
+          minimum: 0
+          example: 15
+        lock_duration_minutes:
+          type: integer
+          minimum: 5
+          maximum: 30
+          example: 10
+        free_cancel_hours:
+          type: integer
+          minimum: 0
+          example: 24
+        max_slots_per_booking:
+          type: integer
+          minimum: 1
+          maximum: 8
+          example: 4
+        updated_at:
+          type: string
+          format: date-time
+
+    UpdateVenueSettingRequest:
+      type: object
+      required:
+        - venue_name
+        - timezone
+        - currency
+        - open_time
+        - close_time
+        - max_advance_days
+        - min_cutoff_minutes
+        - lock_duration_minutes
+        - free_cancel_hours
+        - max_slots_per_booking
+      properties:
+        venue_name:
+          type: string
+          maxLength: 120
+        timezone:
+          type: string
+          maxLength: 64
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+        open_time:
+          type: string
+          pattern: '^\d{2}:\d{2}$'
+        close_time:
+          type: string
+          pattern: '^\d{2}:\d{2}$'
+        max_advance_days:
+          type: integer
+          minimum: 1
+          maximum: 90
+        min_cutoff_minutes:
+          type: integer
+          minimum: 0
+        lock_duration_minutes:
+          type: integer
+          minimum: 5
+          maximum: 30
+        free_cancel_hours:
+          type: integer
+          minimum: 0
+        max_slots_per_booking:
+          type: integer
+          minimum: 1
+          maximum: 8
+
+    Court:
+      type: object
+      required: [id, code, name, surface_type, tier, is_active, sort_order]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 1
+        code:
+          type: string
+          example: C1
+        name:
+          type: string
+          example: 1号标准场
+        surface_type:
+          type: string
+          example: PVC
+        tier:
+          $ref: '#/components/schemas/CourtTier'
+        is_active:
+          type: boolean
+          example: true
+        sort_order:
+          type: integer
+          example: 1
+
+    CreateCourtRequest:
+      type: object
+      required: [code, name, tier]
+      properties:
+        code:
+          type: string
+          maxLength: 20
+          example: C7
+        name:
+          type: string
+          maxLength: 100
+          example: 7号标准场
+        surface_type:
+          type: string
+          maxLength: 50
+          default: PVC
+        tier:
+          $ref: '#/components/schemas/CourtTier'
+        is_active:
+          type: boolean
+          default: true
+        sort_order:
+          type: integer
+          default: 0
+
+    UpdateCourtRequest:
+      type: object
+      properties:
+        code:
+          type: string
+          maxLength: 20
+        name:
+          type: string
+          maxLength: 100
+        surface_type:
+          type: string
+          maxLength: 50
+        tier:
+          $ref: '#/components/schemas/CourtTier'
+        is_active:
+          type: boolean
+        sort_order:
+          type: integer
+
+    CourtBlock:
+      type: object
+      required: [id, court_id, block_date, start_time, end_time, reason, created_by, created_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+        court_id:
+          type: integer
+          format: int64
+        court_name:
+          type: string
+        block_date:
+          type: string
+          format: date
+          example: '2026-12-18'
+        start_time:
+          type: string
+          pattern: '^\d{2}:\d{2}$'
+          example: '18:00'
+        end_time:
+          type: string
+          pattern: '^\d{2}:\d{2}$'
+          example: '21:00'
+        reason:
+          type: string
+          example: 1号场顶灯检修
+        created_by:
+          type: integer
+          format: int64
+        created_at:
+          type: string
+          format: date-time
+
+    CreateCourtBlockRequest:
+      type: object
+      required: [court_id, block_date, start_time, end_time, reason]
+      properties:
+        court_id:
+          type: integer
+          format: int64
+          example: 1
+        block_date:
+          type: string
+          format: date
+          example: '2026-12-18'
+        start_time:
+          type: string
+          pattern: '^\d{2}:\d{2}$'
+          example: '18:00'
+        end_time:
+          type: string
+          pattern: '^\d{2}:\d{2}$'
+          example: '21:00'
+        reason:
+          type: string
+          minLength: 2
+          maxLength: 255
+          example: 1号场顶灯检修
+
+    # --------------------------------------------------------------------------
+    # M3: Pricing Rules Schemas
+    # --------------------------------------------------------------------------
+    PricingRule:
+      type: object
+      required: [id, court_tier, day_type, start_time, end_time, price_cents, is_active]
+      properties:
+        id:
+          type: integer
+          format: int64
+        court_tier:
+          $ref: '#/components/schemas/CourtTier'
+        day_type:
+          $ref: '#/components/schemas/DayType'
+        start_time:
+          type: string
+          pattern: '^\d{2}:\d{2}$'
+          example: '18:00'
+        end_time:
+          type: string
+          pattern: '^\d{2}:\d{2}$'
+          example: '23:00'
+        price_cents:
+          type: integer
+          minimum: 0
+          example: 4000
+        is_active:
+          type: boolean
+          example: true
+
+    CreatePricingRuleRequest:
+      type: object
+      required: [court_tier, day_type, start_time, end_time, price_cents]
+      properties:
+        court_tier:
+          $ref: '#/components/schemas/CourtTier'
+        day_type:
+          $ref: '#/components/schemas/DayType'
+        start_time:
+          type: string
+          pattern: '^\d{2}:\d{2}$'
+        end_time:
+          type: string
+          pattern: '^\d{2}:\d{2}$'
+        price_cents:
+          type: integer
+          minimum: 0
+        is_active:
+          type: boolean
+          default: true
+
+    UpdatePricingRuleRequest:
+      type: object
+      properties:
+        court_tier:
+          $ref: '#/components/schemas/CourtTier'
+        day_type:
+          $ref: '#/components/schemas/DayType'
+        start_time:
+          type: string
+          pattern: '^\d{2}:\d{2}$'
+        end_time:
+          type: string
+          pattern: '^\d{2}:\d{2}$'
+        price_cents:
+          type: integer
+          minimum: 0
+        is_active:
+          type: boolean
+
+    # --------------------------------------------------------------------------
+    # M4 & M5: Availability, Bookings & Payments Schemas
+    # --------------------------------------------------------------------------
+    AvailabilitySlot:
+      type: object
+      required: [start, end, status, price_cents]
+      properties:
+        start:
+          type: string
+          pattern: '^\d{2}:\d{2}$'
+          example: '19:00'
+        end:
+          type: string
+          pattern: '^\d{2}:\d{2}$'
+          example: '20:00'
+        status:
+          $ref: '#/components/schemas/SlotAvailabilityStatus'
+        price_cents:
+          type: integer
+          minimum: 0
+          example: 4000
+
+    AvailabilityCourtColumn:
+      type: object
+      required: [id, code, name, tier, slots]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 1
+        code:
+          type: string
+          example: C1
+        name:
+          type: string
+          example: 1号标准场
+        tier:
+          $ref: '#/components/schemas/CourtTier'
+        slots:
+          type: array
+          items:
+            $ref: '#/components/schemas/AvailabilitySlot'
+
+    AvailabilityGrid:
+      type: object
+      required: [date, day_type, timezone, currency, open_time, close_time, courts]
+      properties:
+        date:
+          type: string
+          format: date
+          example: '2026-12-18'
+        day_type:
+          $ref: '#/components/schemas/DayType'
+        timezone:
+          type: string
+          example: Asia/Kuala_Lumpur
+        currency:
+          type: string
+          example: MYR
+        open_time:
+          type: string
+          example: '08:00'
+        close_time:
+          type: string
+          example: '23:00'
+        courts:
+          type: array
+          items:
+            $ref: '#/components/schemas/AvailabilityCourtColumn'
+
+    CreateBookingRequest:
+      type: object
+      description: Client submits booking intent only. Any price field is ignored and rejected by strict validation.
+      required: [court_id, play_date, slots]
+      properties:
+        court_id:
+          type: integer
+          format: int64
+          example: 1
+        play_date:
+          type: string
+          format: date
+          example: '2026-12-18'
+        slots:
+          type: array
+          minItems: 1
+          maxItems: 4
+          description: Consecutive 1-hour slot start times on the same court and date (`HH:00`).
+          items:
+            type: string
+            pattern: '^\d{2}:00$'
+          example: ['19:00', '20:00']
+
+    CreateWalkInBookingRequest:
+      type: object
+      required: [court_id, play_date, slots, payment_provider]
+      properties:
+        court_id:
+          type: integer
+          format: int64
+          example: 2
+        play_date:
+          type: string
+          format: date
+          example: '2026-12-18'
+        slots:
+          type: array
+          minItems: 1
+          maxItems: 4
+          items:
+            type: string
+            pattern: '^\d{2}:00$'
+          example: ['22:00']
+        payment_provider:
+          $ref: '#/components/schemas/OfflinePaymentProvider'
+        user_id:
+          type: integer
+          format: int64
+          nullable: true
+          description: Optional existing registered user ID
+        guest_name:
+          type: string
+          maxLength: 100
+          nullable: true
+          example: 陈先生
+        guest_phone:
+          type: string
+          maxLength: 30
+          nullable: true
+          example: '+60123456789'
+
+    BookingSlotSnapshot:
+      type: object
+      required: [slot_start, slot_end, unit_price_cents]
+      properties:
+        slot_start:
+          type: string
+          example: '19:00'
+        slot_end:
+          type: string
+          example: '20:00'
+        unit_price_cents:
+          type: integer
+          minimum: 0
+          example: 4000
+
+    PaymentSummary:
+      type: object
+      required: [id, provider, amount_cents, currency, status]
+      properties:
+        id:
+          type: integer
+          format: int64
+        provider:
+          $ref: '#/components/schemas/PaymentProvider'
+        amount_cents:
+          type: integer
+          minimum: 0
+        currency:
+          type: string
+          example: MYR
+        status:
+          $ref: '#/components/schemas/PaymentStatus'
+        paid_at:
+          type: string
+          format: date-time
+          nullable: true
+        refunded_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    BookingDetail:
+      type: object
+      required:
+        - id
+        - booking_no
+        - booking_source
+        - court_id
+        - court_name
+        - play_date
+        - start_time
+        - end_time
+        - start_at
+        - slot_count
+        - currency
+        - total_cents
+        - status
+        - slots
+        - created_at
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 1024
+        booking_no:
+          type: string
+          example: BK-20261218-A9F2
+        user_id:
+          type: integer
+          format: int64
+          nullable: true
+        guest_name:
+          type: string
+          nullable: true
+        guest_phone:
+          type: string
+          nullable: true
+        booking_source:
+          $ref: '#/components/schemas/BookingSource'
+        court_id:
+          type: integer
+          format: int64
+          example: 1
+        court_name:
+          type: string
+          example: 1号标准场
+        play_date:
+          type: string
+          format: date
+          example: '2026-12-18'
+        start_time:
+          type: string
+          example: '19:00'
+        end_time:
+          type: string
+          example: '21:00'
+        start_at:
+          type: string
+          format: date-time
+          example: '2026-12-18T11:00:00Z'
+        slot_count:
+          type: integer
+          minimum: 1
+          maximum: 4
+          example: 2
+        currency:
+          type: string
+          example: MYR
+        total_cents:
+          type: integer
+          minimum: 0
+          example: 8000
+        status:
+          $ref: '#/components/schemas/BookingStatus'
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          example: '2026-12-10T14:10:00Z'
+        checked_in_at:
+          type: string
+          format: date-time
+          nullable: true
+        cancelled_at:
+          type: string
+          format: date-time
+          nullable: true
+        cancel_reason:
+          type: string
+          nullable: true
+        slots:
+          type: array
+          items:
+            $ref: '#/components/schemas/BookingSlotSnapshot'
+        latest_payment:
+          allOf:
+            - $ref: '#/components/schemas/PaymentSummary'
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+
+    CreateBookingResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [booking, checkout_url]
+          properties:
+            booking:
+              $ref: '#/components/schemas/BookingDetail'
+            checkout_url:
+              type: string
+              format: uri
+              example: https://checkout.stripe.com/c/pay/cs_test_a1b2c3d4e5
+
+    PaginatedBookingListResponse:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/BookingDetail'
+        meta:
+          $ref: '#/components/schemas/PaginationMetaWrapper'
+
+    CancelBookingResult:
+      type: object
+      required: [id, booking_no, status, refund_initiated, cancelled_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 1024
+        booking_no:
+          type: string
+          example: BK-20261218-A9F2
+        status:
+          $ref: '#/components/schemas/BookingStatus'
+          example: REFUND_PENDING
+        refund_initiated:
+          type: boolean
+          example: true
+        cancelled_at:
+          type: string
+          format: date-time
+          example: '2026-12-11T08:00:00Z'
+
+    BookingConflictItem:
+      type: object
+      required: [booking_id, booking_no, status, slots]
+      properties:
+        booking_id:
+          type: integer
+          format: int64
+        booking_no:
+          type: string
+        status:
+          $ref: '#/components/schemas/BookingStatus'
+        slots:
+          type: array
+          items:
+            type: string
